@@ -1,0 +1,126 @@
+import admin from "firebase-admin";
+
+const DATABASE_ID = "ai-studio-android-earnpay-15140af9-7a64-4b8a-bf0e-42f5a75fca29";
+
+function getDb() {
+  if (!admin.apps.length) {
+    const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
+    if (!raw) {
+      throw new Error("FIREBASE_SERVICE_ACCOUNT env variable is missing");
+    }
+    const serviceAccount = JSON.parse(raw);
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount),
+    });
+  }
+  const db = admin.firestore();
+  try {
+    db.settings({ databaseId: DATABASE_ID });
+  } catch (_) {
+    // Already initialized
+  }
+  return db;
+}
+
+export default async function handler(req, res) {
+  try {
+    const params = { ...(req.query || {}), ...(req.body || {}) };
+
+    const userId = String(
+      params.user_id || params.userid || params.uid || params.subid || ""
+    ).trim();
+    const conversionId = String(
+      params.conversion_id || params.txid || params.transaction_id || params.trans_id || ""
+    ).trim();
+    const status = String(params.status || "approved").trim().toLowerCase();
+
+    const rawPayout = Number(
+      params.payout_amount || params.payout || params.amount || params.reward || 0
+    );
+
+    if (!userId || !conversionId) {
+      return res.status(400).json({ ok: false, error: "Missing user_id or conversion_id" });
+    }
+
+    // Rejected / reversed conversion par coins add na karein, par 200 OK bhejein
+    if (["rejected", "declined", "chargeback", "reversed", "failed"].includes(status)) {
+      return res.status(200).json({ ok: true, ignored: true, reason: `status=${status}` });
+    }
+
+    if (!Number.isFinite(rawPayout) || rawPayout <= 0) {
+      return res.status(400).json({ ok: false, error: "Invalid payout amount" });
+    }
+
+    const db = getDb();
+    const txDocId = `rewardtym_${conversionId}`;
+    const txRef = db.collection("transactions").doc(txDocId);
+    const userRef = db.collection("users").doc(userId);
+    const configRef = db.collection("app_config").doc("monetization");
+
+    const result = await db.runTransaction(async (t) => {
+      const existingTx = await t.get(txRef);
+      if (existingTx.exists) {
+        return { duplicate: true };
+      }
+
+      const [userSnap, configSnap] = await Promise.all([
+        t.get(userRef),
+        t.get(configRef),
+      ]);
+
+      if (!userSnap.exists) {
+        throw new Error(`USER_NOT_FOUND:${userId}`);
+      }
+
+      const cfg = configSnap.exists ? configSnap.data() : {};
+      const marginPercent = Math.min(95, Math.max(0, Number(cfg.ownerProfitMarginPercent ?? 50)));
+      const pointsPerDollar = Math.max(10, Number(cfg.pointsPerDollar ?? 100));
+
+      const rawUserCash = (rawPayout * (100 - marginPercent)) / 100;
+      const userCash = Math.round(rawUserCash * 100) / 100;
+      const userPoints = Math.round(userCash * pointsPerDollar);
+      const now = Date.now();
+
+      t.update(userRef, {
+        totalPoints: admin.firestore.FieldValue.increment(userPoints),
+        cashBalance: admin.firestore.FieldValue.increment(userCash),
+        totalEarnings: admin.firestore.FieldValue.increment(userCash),
+        updatedAt: now,
+      });
+
+      t.set(txRef, {
+        id: txDocId,
+        userId,
+        title: "RewardTym App Offer",
+        subtitle: `Verified conversion (${conversionId})`,
+        category: "OFFERWALL",
+        pointsChange: userPoints,
+        cashChange: userCash,
+        status: "COMPLETED",
+        referenceId: conversionId,
+        timestamp: now,
+      });
+
+      const notifId = `notif_rt_${conversionId}`;
+      t.set(db.collection("notifications").doc(notifId), {
+        id: notifId,
+        userId,
+        title: "Offer Reward Credited!",
+        message: `You earned +${userPoints} pts ($${userCash.toFixed(2)}) from RewardTym.`,
+        type: "REWARD",
+        isRead: false,
+        timestamp: now,
+      });
+
+      return { duplicate: false, userPoints, userCash };
+    });
+
+    return res.status(200).json({ ok: true, ...result });
+  } catch (err) {
+    const msg = err?.message || "Server error";
+    if (msg.startsWith("USER_NOT_FOUND:")) {
+      return res.status(404).json({ ok: false, error: msg });
+    }
+    return res.status(500).json({ ok: false, error: msg });
+  }
+}
