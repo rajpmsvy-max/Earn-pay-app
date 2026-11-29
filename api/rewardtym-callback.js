@@ -11,24 +11,53 @@ function getDb() {
   return getFirestore(getApps()[0], DB_ID);
 }
 
+function cleanVal(v) {
+  const s = String(v ?? '').trim();
+  if (!s || (s.startsWith('{') && s.endsWith('}'))) return '';
+  return s;
+}
+
+function pickParam(sources, keys) {
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    for (const k of keys) {
+      const s = cleanVal(src[k]);
+      if (s) return s;
+    }
+  }
+  return '';
+}
+
 module.exports = async (req, res) => {
   try {
-    const q = { ...(req.query || {}), ...(req.body || {}) };
-    const userId = String(q.user_id || q.userid || q.uid || q.subid || '').trim();
-    const conversionId = String(
-      q.conversion_id || q.txid || q.transaction_id || q.trans_id || ''
-    ).trim();
-    const status = String(q.status || 'approved').trim().toLowerCase();
-    const grossUsd = parseFloat(q.payout_amount || q.payout || q.amount || q.reward || '0') || 0;
+    let bodyObj = req.body || {};
+    if (typeof bodyObj === 'string') {
+      try { bodyObj = JSON.parse(bodyObj); } catch (_) { bodyObj = {}; }
+    }
+    const nested =
+      (bodyObj && typeof bodyObj.data === 'object' && bodyObj.data) ||
+      (bodyObj && typeof bodyObj.payload === 'object' && bodyObj.payload) ||
+      {};
+    const sources = [nested, bodyObj, req.query || {}];
 
-    if (!userId || !conversionId) {
-      return res.status(400).send('Missing user_id or conversion_id');
-    }
-    if (['rejected', 'declined', 'chargeback', 'reversed', 'failed'].includes(status)) {
-      return res.status(200).send('OK');
-    }
-    if (grossUsd <= 0) {
-      return res.status(400).send('Invalid payout amount');
+    const userId = pickParam(sources, ['user_id', 'userid', 'uid', 'subid', 'player_id']);
+    const conversionId = pickParam(sources, ['conversion_id', 'txid', 'transaction_id', 'trans_id', 'id']);
+    const status = (pickParam(sources, ['status', 'state']) || 'approved').toLowerCase();
+    const grossUsd = parseFloat(
+      pickParam(sources, ['payout_amount', 'payout', 'amount', 'reward', 'usd_amount']) || '0'
+    ) || 0;
+
+    const isRejected = ['rejected', 'declined', 'chargeback', 'reversed', 'failed'].includes(status);
+    const isTestPing =
+      Boolean(bodyObj.test || bodyObj.is_test || (req.query && (req.query.test || req.query.is_test))) ||
+      !userId ||
+      !conversionId ||
+      grossUsd <= 0 ||
+      userId.toLowerCase().startsWith('test');
+
+    // Test ping par bhi 200 OK bhejein (bina kisi ko free coin diye)
+    if (isRejected || isTestPing) {
+      return res.status(200).json({ ok: true, credited: false });
     }
 
     const db = getDb();
@@ -39,6 +68,7 @@ module.exports = async (req, res) => {
     const outcome = await db.runTransaction(async (tx) => {
       const existingCb = await tx.get(cbRef);
       if (existingCb.exists) return 'DUPLICATE';
+
       const userSnap = await tx.get(userRef);
       if (!userSnap.exists) return 'USER_NOT_FOUND';
 
@@ -79,8 +109,7 @@ module.exports = async (req, res) => {
       return 'CREDITED';
     });
 
-    if (outcome === 'USER_NOT_FOUND') return res.status(404).send('User not found');
-    return res.status(200).send('OK');
+    return res.status(200).json({ ok: true, credited: outcome === 'CREDITED', outcome });
   } catch (err) {
     console.error(err);
     return res.status(500).send('Error');
